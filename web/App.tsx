@@ -684,6 +684,10 @@ export function App() {
     return () => window.removeEventListener(SETTINGS_EVENT, load);
   }, []);
   const firstStart = useRef(false);
+  // Whether this is the first start is known only once the settings are read. The tour waits for it: a reload on
+  // #/welcome (the app's own reload for a new version, ⌘R) would otherwise open the tour from ⌘K, its practice, and
+  // that would be kept over the place of the first-start tour (web/tourresume.ts).
+  const [startKnown, setStartKnown] = useState(false);
   // Keep awake (⇧W): the Mac does not sleep, lid closed too, while a task is in Working.
   const [keepAwake, setKeepAwake] = useState(true);
   // Below keep awake: also for the server's sessions here, and for computer use (a lease, server/awakelease.ts).
@@ -978,6 +982,7 @@ export function App() {
           settingsRead.current = true;
           firstStart.current = !s.onboardedAt;
           if (!s.onboardedAt) setTour(true);
+          setStartKnown(true);
         }
         setKeepAwake(s.keepAwake);
         setAwakeFor({ awakeServer: s.awakeServer !== false, awakeComputerUse: s.awakeComputerUse !== false });
@@ -999,7 +1004,9 @@ export function App() {
         // The UI language is the person's own (server); localStorage only makes the first paint right.
         if (s.language) setLang(langOf(s.language));
       })
-      .catch(() => {});
+      .catch(() => {
+        if (first) setStartKnown(true);
+      });
   }, []);
   useEffect(() => loadSettings(true), [loadSettings]);
   useEffect(() => {
@@ -5506,11 +5513,11 @@ export function App() {
   };
   const previewHereRef = useRef(previewHere);
   previewHereRef.current = previewHere;
-  // "In the app" (links.ts `openLinkAs` 'app'): the link opens in the preview next to the open task's chat. Only the
-  // desktop app's webview shows any site (a browser's iframe is refused by most); without an open task it is not
-  // taken and the link opens in a new tab.
+  // "Preview" (links.ts `openLinkAs` 'app'): the link opens in the preview next to the open task's chat. The desktop
+  // app's webview shows any site; a browser's iframe shows only sites that allow framing. Without an open task it is
+  // not taken and the link opens in a new tab.
   const appLinkHere = (url: string) => {
-    if (!task || !inElectron) return false;
+    if (!task) return false;
     setBrowserOpen(null);
     setPreviewFor(task.id, { label: "", url });
     return true;
@@ -7818,7 +7825,7 @@ export function App() {
           onGithub={openGithubTask}
         />
       )}
-      {tour && (
+      {tour && startKnown && (
         <Onboarding
           firstRun={firstStart.current}
           onFinish={(then, task) => {

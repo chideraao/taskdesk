@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { until } from './testuntil.ts';
 import path from 'node:path';
+import { uploadCopyName } from './uploadpaths.ts';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'td-runner-'));
 const data = path.join(dir, 'data');
@@ -41,6 +42,12 @@ L="$(dirname "$0")/log"
 cmd=$1; shift
 if [ "$cmd" = attach ]; then
   echo "$2" >> "$L/$1.attached"
+  if [ -f "$L/$1.failure" ]; then
+    cat "$L/$1.events"
+    printf 'Reading prompt from stdin...\\n' >&2
+    printf '\\0x 1\\n'
+    exit 0
+  fi
   exec cat "$L/$1.events"
 fi
 if [ "$cmd" = stop ]; then echo "$*" >> "$L/stop"; exit 0; fi
@@ -371,6 +378,35 @@ test('Codex exit 1 preserves the turn failure and routes workspace credit exhaus
     store.deleteTask(task.id);
   }
 });
+
+for (const failureAlreadyRead of [false, true]) {
+  test(`recover: Codex routes workspace credit exhaustion after reattach (failure already read: ${failureAlreadyRead})`, async (t) => {
+    const id = failureAlreadyRead ? 'codex-credits-replayed' : 'codex-credits-live';
+    const providersFile = path.join(data, 'providers.json');
+    fs.writeFileSync(providersFile, JSON.stringify([{ id, kind: 'codex', name: 'Codex', models: [''] }]));
+    t.after(() => fs.rmSync(providersFile, { force: true }));
+    const task = store.createTask({ prompt: 'p', cwd: work, model: '', provider: id, owner: 'sam' });
+    const unit = unitForTask(task.id);
+    const message = 'Your workspace is out of credits. Ask your workspace owner to refill in order to continue.';
+    const events = [
+      { type: 'turn.started' },
+      { type: 'error', message },
+      { type: 'turn.failed', error: { message } },
+    ];
+    fs.writeFileSync(path.join(log, `${unit}.events`), events.map(e => JSON.stringify(e)).join('\n') + '\n');
+    fs.writeFileSync(path.join(log, `${unit}.failure`), '');
+    const run = { mode: 'continue', fresh: false, scheduled: false, tools: [], toolEvents: [], unread: [], outcome: { ask: null, done: null, lastText: '', error: null, aborted: false, limit: null } };
+    store.updateTask(task.id, { busy: true, status: 'working', relay: { unit, offset: 0, pending: [], at: Date.now(), run, engine: { kind: 'codex', lines: failureAlreadyRead ? events.length : 1, metered: false } } as never });
+    recover();
+    await until('the reattached Codex turn routes the limit', () => {
+      const current = store.getTask(task.id);
+      return !!current && !current.busy && current.status === 'input';
+    }, 10_000);
+    const chat = store.getEvents(task.id);
+    assert.ok(chat.some(e => (e.kind === 'user' || e.kind === 'status') && e.text.includes(message.replace(/\.$/, ''))));
+    assert.deepEqual(chat.filter(e => e.kind === 'error'), []);
+  });
+}
 
 // A Codex turn attached again after a restart runs in its owner's scope: the place it records is the owner's (their
 // places.json), not the server's, where the place is unknown.
@@ -717,8 +753,8 @@ test('old sessions of the service user start fresh as the owner; uploads are cop
   await send(task.id, `look at ${path.join(up, 'note.txt')} and ${path.join(other, 'theirs.txt')} please`, 'continue');
   const argv = fs.readFileSync(path.join(log, `${unitForTask(task.id)}.args`), 'utf8');
   assert.ok(!argv.includes('old-session'), 'no --resume of a session the owner cannot read');
-  assert.equal(fs.readFileSync(path.join(log, 'td-sam', 'tmp', 'taskdesk-uploads', '2026-11-19-note.txt'), 'utf8'), 'secret note');
-  assert.ok(!fs.existsSync(path.join(log, 'td-sam', 'tmp', 'taskdesk-uploads', '2026-11-19-theirs.txt')), "another person's upload is not copied");
+  assert.equal(fs.readFileSync(path.join(log, 'td-sam', 'tmp', 'taskdesk-uploads', uploadCopyName(path.join(up, 'note.txt'))), 'utf8'), 'secret note');
+  assert.ok(!fs.existsSync(path.join(log, 'td-sam', 'tmp', 'taskdesk-uploads', uploadCopyName(path.join(other, 'theirs.txt')))), "another person's upload is not copied");
 });
 
 test('back on Claude from another provider: a new session with a handover, never --resume of that provider\'s session', async () => {
@@ -953,7 +989,7 @@ test('an incognito task runs in its box: no Taskdesk prompt, tools or name; Task
   assert.ok(!/report_done|ask_user|Taskdesk|taskdesk|Sam\b/.test(args.slice(7).join('\n').replace(/TASKDESK_|taskdesk-as/g, '')), 'nothing of Taskdesk or the person on the command line');
   assert.ok(!raw.includes(work), 'not the folder of the task on the server');
   assert.ok(!/setting-sources=\w/.test(raw), 'no settings, CLAUDE.md or memory of the person');
-  assert.equal(fs.readFileSync(path.join(log, 'box', 'u1-note.txt'), 'utf8'), 'file text', 'the upload went into the box');
+  assert.equal(fs.readFileSync(path.join(log, 'box', uploadCopyName(path.join(up, 'note.txt'))), 'utf8'), 'file text', 'the upload went into the box');
   assert.equal(fs.readFileSync(path.join(log, `${unit}.secrets`), 'utf8'), 'CLAUDE_CODE_OAUTH_TOKEN=tok-test-123\n');
   // What Taskdesk says by itself: one neutral line in the chat (and so to the agent).
   await send(task.id, 'The Taskdesk service restarted while you were working. Check where you stopped and continue.', 'continue', 'system');
@@ -1131,7 +1167,7 @@ test('uploads are copied to the owner for Codex and Antigravity turns too', asyn
   try {
     const cx = store.createTask({ prompt: 'p', cwd: work, model: '', provider: 'codex-up', owner: 'sam', createdBy: { kind: 'person', person: 'sam' } });
     await send(cx.id, `see ${cxFile} (image #1)`, 'continue');
-    const cxCopied = path.join(log, 'td-sam', 'tmp', 'taskdesk-uploads', '2026-12-11-cx1-shot_1.png');
+    const cxCopied = path.join(log, 'td-sam', 'tmp', 'taskdesk-uploads', uploadCopyName(cxFile));
     assert.equal(fs.readFileSync(cxCopied, 'utf8'), 'codex-img');
     const cxStdin = fs.readFileSync(path.join(log, `${unitForTask(cx.id)}.stdin`), 'utf8');
     assert.ok(cxStdin.includes(cxCopied), 'Codex receives the copied upload path');
@@ -1139,7 +1175,7 @@ test('uploads are copied to the owner for Codex and Antigravity turns too', asyn
 
     const agy = store.createTask({ prompt: 'p', cwd: work, model: 'gemini-4-neon', provider: 'agy-up', owner: 'sam', createdBy: { kind: 'person', person: 'sam' } });
     await send(agy.id, `see ${agyFile} (image #1)`, 'continue');
-    const agyCopied = path.join(log, 'td-sam', 'tmp', 'taskdesk-uploads', '2026-12-11-agy1-shot_2.png');
+    const agyCopied = path.join(log, 'td-sam', 'tmp', 'taskdesk-uploads', uploadCopyName(agyFile));
     assert.equal(fs.readFileSync(agyCopied, 'utf8'), 'agy-img');
   } finally {
     fs.rmSync(readStdin, { force: true });
